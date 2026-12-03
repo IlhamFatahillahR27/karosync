@@ -6,6 +6,7 @@ import {
 } from '../src/protocol';
 import {
   WebRtcSender,
+  preferLowLatencyOpusSdp,
   type DataChannelLike,
   type PeerConnectionLike,
   type RouteInfo,
@@ -256,5 +257,25 @@ describe('WebRtcSender', () => {
     expect(sentSignals).toHaveLength(1);
     expect(sentSignals[0]?.sdp?.type).toBe('answer');
     sender.close();
+  });
+
+  it('optimizes Opus SDP for 10ms framing while keeping RFC 4566 m=/c=/a= line order', () => {
+    const sampleSdp = [
+      'v=0',
+      'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+      'c=IN IP4 0.0.0.0',
+      'a=rtpmap:111 opus/48000/2',
+      'a=fmtp:111 minptime=20;useinbandfec=1',
+    ].join('\r\n');
+
+    const optimized = preferLowLatencyOpusSdp(sampleSdp)!;
+    const lines = optimized.split('\r\n');
+
+    // c= must remain immediately after m=audio (never interrupted by a= lines)
+    expect(lines[1]).toBe('m=audio 9 UDP/TLS/RTP/SAVPF 111');
+    expect(lines[2]).toBe('c=IN IP4 0.0.0.0');
+    expect(optimized).toContain('a=fmtp:111 minptime=10;useinbandfec=0;stereo=0');
+    expect(optimized).toContain('a=ptime:10');
+    expect(lines.indexOf('a=ptime:10')).toBeGreaterThan(lines.indexOf('c=IN IP4 0.0.0.0'));
   });
 });

@@ -2,13 +2,16 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   AudioMixer,
   COMPRESSOR_PRESETS,
+  createSoftClipCurve,
   type AnalyserNodeLike,
   type AudioContextLike,
   type AudioNodeLike,
   type BiquadFilterNodeLike,
   type DynamicsCompressorNodeLike,
   type GainNodeLike,
+  type GateNodeLike,
   type HiddenAudioElementLike,
+  type WaveShaperNodeLike,
 } from '../src/audio-mixer';
 
 function createFakeAudioParam(initial = 0) {
@@ -29,6 +32,7 @@ class FakeNode implements AudioNodeLike {
   }
   public disconnect(): void {
     this.disconnected = true;
+    this.connectedTo = [];
   }
 }
 
@@ -49,6 +53,15 @@ class FakeAnalyserNode extends FakeNode implements AnalyserNodeLike {
   public getByteTimeDomainData(array: Uint8Array<ArrayBuffer>): void {
     array.fill(128);
   }
+
+  public howlBin: number | null = null;
+
+  public getFloatFrequencyData(array: Float32Array<ArrayBuffer>): void {
+    array.fill(-100);
+    if (this.howlBin !== null) {
+      array[this.howlBin] = -20;
+    }
+  }
 }
 
 class FakeCompressorNode extends FakeNode implements DynamicsCompressorNodeLike {
@@ -64,6 +77,22 @@ class FakeBiquadFilterNode extends FakeNode implements BiquadFilterNodeLike {
   public type: BiquadFilterType = 'lowpass';
   public readonly frequency = createFakeAudioParam(350);
   public readonly Q = createFakeAudioParam(1);
+  public readonly gain = createFakeAudioParam(0);
+}
+
+class FakeWaveShaperNode extends FakeNode implements WaveShaperNodeLike {
+  public curve: Float32Array<ArrayBuffer> | null = null;
+  public oversample: OverSampleType = '4x';
+}
+
+class FakeGateNode extends FakeNode implements GateNodeLike {
+  public messages: unknown[] = [];
+  public readonly port = {
+    onmessage: null as ((event: { data: unknown }) => void) | null,
+    postMessage: (message: unknown) => {
+      this.messages.push(message);
+    },
+  };
 }
 
 class FakeAudioContext implements AudioContextLike {
@@ -77,7 +106,14 @@ class FakeAudioContext implements AudioContextLike {
   public compressors: FakeCompressorNode[] = [];
   public filters: FakeBiquadFilterNode[] = [];
   public sources: FakeNode[] = [];
+  public shapers: FakeWaveShaperNode[] = [];
   public closed = false;
+
+  public createWaveShaper(): WaveShaperNodeLike {
+    const node = new FakeWaveShaperNode();
+    this.shapers.push(node);
+    return node;
+  }
 
   public createMediaStreamSource(): AudioNodeLike {
     const node = new FakeNode();
@@ -142,19 +178,24 @@ describe('AudioMixer', () => {
     const fakeStream = { id: 'mic-1' } as unknown as MediaStream;
     mixer.attachStream('client-1', fakeStream);
 
-    // Master bus: masterGain (gains[0]) -> compressor[0] -> destination
+    // Master bus: masterGain (gains[0]) -> 6 flat notches -> compressor[0] -> destination
     const masterGain = ctx.gains[0]!;
     const compressor = ctx.compressors[0]!;
-    expect(masterGain.connectedTo).toContain(compressor);
+    const notches = ctx.filters.slice(0, 6);
+    expect(masterGain.connectedTo).toContain(notches[0]);
+    expect(masterGain.connectedTo).toContain(ctx.analysers[0]);
+    expect(notches[0]!.connectedTo).toContain(notches[1]);
+    expect(notches[5]!.connectedTo).toEqual([compressor]);
+    expect(notches.every((n) => n.type === 'peaking' && n.gain.value === 0)).toBe(true);
     expect(compressor.connectedTo).toContain(ctx.destination);
     expect(compressor.threshold.value).toBe(-18);
     expect(compressor.ratio.value).toBe(8);
 
     // Peer bus: source[0] -> hpf[0] -> peerGain (gains[1]) -> analyser[0] -> gateGain (gains[2]) -> masterGain
     const peerSource = ctx.sources[0]!;
-    const peerHpf = ctx.filters[0]!;
+    const peerHpf = ctx.filters[6]!;
     const peerGain = ctx.gains[1]!;
-    const peerAnalyser = ctx.analysers[0]!;
+    const peerAnalyser = ctx.analysers[1]!;
     const peerGateGain = ctx.gains[2]!;
     expect(peerHpf.type).toBe('highpass');
     expect(peerHpf.frequency.value).toBe(120);
@@ -230,5 +271,87 @@ describe('AudioMixer', () => {
     expect(peerSource.disconnected).toBe(true);
     expect(sinks[0]!.srcObject).toBeNull();
     expect(ctx.closed).toBe(true);
+  });
+
+  const silentSink = (): HiddenAudioElementLike => ({
+    muted: true,
+    autoplay: true,
+    srcObject: null,
+    play: async () => undefined,
+    pause: () => undefined,
+  });
+
+  it('cuts a persistent howl with a notch and restores it on reset', () => {
+    const ctx = new FakeAudioContext();
+    const mixer = new AudioMixer({
+      audioContextFactory: () => ctx,
+      audioElementFactory: silentSink,
+    });
+    mixer.attachStream('client-1', {} as MediaStream);
+    ctx.analysers[0]!.howlBin = 100;
+
+    let snapshot = mixer.sampleLevels(1000);
+    for (let now = 1050; now <= 1450; now += 50) {
+      snapshot = mixer.sampleLevels(now);
+    }
+    expect(snapshot.activeNotchesHz).toEqual([2344]);
+    expect(ctx.filters[0]!.gain.value).toBe(-12);
+    expect(ctx.filters[0]!.frequency.value).toBeCloseTo(2343.75, 2);
+
+    mixer.setAntiFeedbackDsp({ feedbackSuppressorEnabled: false });
+    expect(ctx.filters[0]!.gain.value).toBe(0);
+    expect(mixer.sampleLevels(2000).activeNotchesHz).toEqual([]);
+  });
+
+  it('swaps the compressor for a zero-latency soft clipper in low latency mode', () => {
+    const ctx = new FakeAudioContext();
+    const mixer = new AudioMixer({ audioContextFactory: () => ctx });
+    mixer.ensureInitialized();
+    const lastNotch = ctx.filters[5]!;
+    const shaper = ctx.shapers[0]!;
+
+    mixer.setAntiFeedbackDsp({ lowLatencyEnabled: true });
+    expect(lastNotch.connectedTo).toEqual([shaper]);
+    expect(shaper.connectedTo).toEqual([ctx.destination]);
+    expect(shaper.oversample).toBe('none');
+    expect(mixer.sampleLevels(1000).compressorReductionDb).toBe(0);
+
+    mixer.setAntiFeedbackDsp({ lowLatencyEnabled: false });
+    expect(lastNotch.connectedTo).toEqual([ctx.compressors[0]]);
+    expect(shaper.connectedTo).toEqual([]);
+
+    const curve = createSoftClipCurve();
+    expect(curve[(curve.length - 1) / 2]).toBe(0);
+    expect(Math.max(...curve)).toBeLessThan(1);
+  });
+
+  it('hands the noise gate to the worklet node once loaded and ticks from its reports', async () => {
+    const ctx = new FakeAudioContext();
+    const gate = new FakeGateNode();
+    const mixer = new AudioMixer({
+      audioContextFactory: () => ctx,
+      audioElementFactory: silentSink,
+      loadGateWorklet: async () => () => gate,
+    });
+    const tick = vi.fn();
+    mixer.setTickListener(tick);
+    mixer.attachStream('client-1', {} as MediaStream);
+    await mixer.whenGateReady();
+
+    const peerAnalyser = ctx.analysers[1]!;
+    const gateGain = ctx.gains[2]!;
+    expect(peerAnalyser.connectedTo).toEqual([gate]);
+    expect(gate.connectedTo).toEqual([gateGain]);
+    expect(gateGain.gain.value).toBe(1);
+    expect(gate.messages[0]).toMatchObject({ type: 'config', enabled: true, threshold: 0.035 });
+    expect(mixer.sampleLevels(1000).levels.get('client-1')!.gateOpen).toBe(false);
+
+    gate.port.onmessage?.({ data: { type: 'gate', gateOpen: true } });
+    expect(tick).toHaveBeenCalledTimes(1);
+    expect(mixer.sampleLevels(1100).levels.get('client-1')!.gateOpen).toBe(true);
+    expect(gateGain.gain.value).toBe(1);
+
+    mixer.removePeer('client-1');
+    expect(gate.messages.at(-1)).toEqual({ type: 'dispose' });
   });
 });

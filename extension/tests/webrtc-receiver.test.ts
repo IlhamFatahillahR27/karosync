@@ -163,4 +163,56 @@ describe('WebRtcReceiverManager', () => {
     expect(createdPcs[1]!.closed).toBe(true);
     expect(manager.getPeerCount()).toBe(0);
   });
+
+  it('keeps polling stats and reports the recent jitter buffer delay', async () => {
+    vi.useFakeTimers();
+    try {
+      const pc = new FakePeerConnection();
+      let jitterBufferDelay = 24;
+      let jitterBufferEmittedCount = 600;
+      const baseStats = await pc.getStats();
+      pc.getStats = async () =>
+        new Map([
+          ...baseStats,
+          [
+            'in-1',
+            { type: 'inbound-rtp', kind: 'audio', jitterBufferDelay, jitterBufferEmittedCount },
+          ],
+        ]);
+      const onRouteInfoChange = vi.fn();
+      const manager = new WebRtcReceiverManager({
+        statsPollIntervalMs: 1000,
+        peerConnectionFactory: () => pc,
+        callbacks: {
+          sendSignal: vi.fn(),
+          onStream: vi.fn(),
+          onConnectionStateChange: vi.fn(),
+          onSelfMuteChange: vi.fn(),
+          onRouteInfoChange,
+        },
+      });
+
+      manager.ensurePeer('client-a');
+      pc.connectionState = 'connected';
+      pc.onconnectionstatechange?.({});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onRouteInfoChange).toHaveBeenLastCalledWith(
+        'client-a',
+        expect.objectContaining({ rttMs: 6, jitterBufferMs: 40 }),
+      );
+
+      jitterBufferDelay += 5;
+      jitterBufferEmittedCount += 200;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(onRouteInfoChange).toHaveBeenLastCalledWith(
+        'client-a',
+        expect.objectContaining({ jitterBufferMs: 25 }),
+      );
+
+      manager.closeAll();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

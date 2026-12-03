@@ -224,7 +224,7 @@ export class KaroSyncMicUI {
                     class="rounded-2xl border px-3 py-2.5 text-left transition cursor-pointer"
                   >
                     <p class="text-xs font-bold">Anti-Dengung</p>
-                    <p class="mt-0.5 text-[10px] opacity-80">AEC (+delay ±100ms)</p>
+                    <p class="mt-0.5 text-[10px] opacity-80">AEC (menambah delay)</p>
                   </button>
                 </div>
                 <p data-el="audio-mode-hint" class="mt-1.5 text-[11px] leading-snug text-slate-400"></p>
@@ -481,8 +481,8 @@ export class KaroSyncMicUI {
     this.audioModeRawBtn.setAttribute('aria-pressed', String(!isAntiFeedback));
 
     this.audioModeHintEl.textContent = isAntiFeedback
-      ? 'Mengaktifkan Echo Cancellation di HP. Redam gema keras, tetapi menambah delay ±100 ms.'
-      : 'Latensi tercepat (~15 ms). Anti-dengung ditangani Noise Gate & High-Pass Filter di Operator (0 ms delay).';
+      ? 'Echo Cancellation HP hampir tidak membantu terhadap speaker TV (HP tidak punya referensi audionya) dan menambah delay.'
+      : 'Jalur tercepat. Dengung ditangani di Operator. Total delay bergantung pada HP, Wi-Fi, dan speaker.';
   }
 
   private render(state: MicSessionState): void {

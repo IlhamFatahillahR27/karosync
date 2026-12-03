@@ -1,3 +1,11 @@
+import {
+  FeedbackDetector,
+  NOTCH_COUNT,
+  NOTCH_Q,
+  NotchAllocator,
+  type NotchAssignment,
+} from './feedback-suppressor';
+
 export interface AudioParamLike {
   value: number;
   setTargetAtTime?: (target: number, startTime: number, timeConstant: number) => void;
@@ -18,6 +26,7 @@ export interface AnalyserNodeLike extends AudioNodeLike {
   readonly frequencyBinCount: number;
   getFloatTimeDomainData?: (array: Float32Array<ArrayBuffer>) => void;
   getByteTimeDomainData(array: Uint8Array<ArrayBuffer>): void;
+  getFloatFrequencyData?: (array: Float32Array<ArrayBuffer>) => void;
 }
 
 export interface DynamicsCompressorNodeLike extends AudioNodeLike {
@@ -33,11 +42,27 @@ export interface BiquadFilterNodeLike extends AudioNodeLike {
   type: BiquadFilterType;
   readonly frequency: AudioParamLike;
   readonly Q: AudioParamLike;
+  readonly gain: AudioParamLike;
 }
+
+export interface WaveShaperNodeLike extends AudioNodeLike {
+  curve: Float32Array<ArrayBuffer> | null;
+  oversample: OverSampleType;
+}
+
+export interface GateNodeLike extends AudioNodeLike {
+  readonly port: {
+    onmessage: ((event: { data: unknown }) => void) | null;
+    postMessage(message: unknown): void;
+  };
+}
+
+export type GateNodeFactory = () => GateNodeLike;
 
 export interface AudioContextLike {
   readonly state: AudioContextState;
   readonly currentTime: number;
+  readonly sampleRate?: number;
   readonly baseLatency?: number;
   readonly outputLatency?: number;
   readonly destination: AudioNodeLike;
@@ -46,6 +71,7 @@ export interface AudioContextLike {
   createAnalyser(): AnalyserNodeLike;
   createDynamicsCompressor(): DynamicsCompressorNodeLike;
   createBiquadFilter?: () => BiquadFilterNodeLike;
+  createWaveShaper?: () => WaveShaperNodeLike;
   resume(): Promise<void>;
   close(): Promise<void>;
 }
@@ -99,6 +125,8 @@ export interface AntiFeedbackDspSettings {
   noiseGateEnabled: boolean;
   noiseGateThreshold: number;
   noiseGateHoldMs: number;
+  feedbackSuppressorEnabled: boolean;
+  lowLatencyEnabled: boolean;
 }
 
 export const MIN_NOISE_GATE_THRESHOLD = 0.01;
@@ -111,6 +139,8 @@ export const DEFAULT_ANTI_FEEDBACK_DSP: AntiFeedbackDspSettings = {
   noiseGateEnabled: true,
   noiseGateThreshold: 0.035,
   noiseGateHoldMs: 260,
+  feedbackSuppressorEnabled: true,
+  lowLatencyEnabled: false,
 };
 
 export interface HiddenAudioElementLike {
@@ -132,6 +162,7 @@ export interface MixerSampleSnapshot {
   levels: Map<string, PeerLevelMetrics>;
   maxActiveRms: number;
   compressorReductionDb: number;
+  activeNotchesHz?: number[];
 }
 
 export interface AudioMixerOptions {
@@ -140,6 +171,7 @@ export interface AudioMixerOptions {
   initialCompressorSettings?: Partial<CompressorSettings>;
   initialAntiFeedbackDsp?: Partial<AntiFeedbackDspSettings>;
   onStateChange?: (state: AudioContextState) => void;
+  loadGateWorklet?: (ctx: AudioContextLike) => Promise<GateNodeFactory | null>;
 }
 
 interface PeerChannel {
@@ -150,6 +182,7 @@ interface PeerChannel {
   analyser: AnalyserNodeLike;
   gateGainNode: GainNodeLike;
   gateOpen: boolean;
+  gateNode: GateNodeLike | null;
   lastAboveGateAtMs: number;
   floatBuffer: Float32Array<ArrayBuffer>;
   byteBuffer: Uint8Array<ArrayBuffer>;
@@ -167,6 +200,13 @@ const RAMP_TIME_CONSTANT_SEC = 0.015;
 const GATE_ATTACK_TIME_CONSTANT_SEC = 0.003;
 const GATE_RELEASE_TIME_CONSTANT_SEC = 0.055;
 const GATE_HYSTERESIS_RATIO = 0.72;
+const FEEDBACK_FFT_SIZE = 2048;
+const DEFAULT_SAMPLE_RATE = 48000;
+const MIN_TICK_INTERVAL_MS = 15;
+const GATE_WORKLET_URL = 'worklets/noise-gate.js';
+const GATE_WORKLET_NAME = 'karosync-noise-gate';
+const SOFT_CLIP_KNEE = 0.7;
+const SOFT_CLIP_CURVE_SIZE = 2049;
 
 function clampRange(value: number, min: number, max: number, fallback: number): number {
   if (!Number.isFinite(value)) {
@@ -219,6 +259,14 @@ export function normalizeAntiFeedbackDsp(
       1000,
       base.noiseGateHoldMs,
     ),
+    feedbackSuppressorEnabled:
+      typeof partial?.feedbackSuppressorEnabled === 'boolean'
+        ? partial.feedbackSuppressorEnabled
+        : base.feedbackSuppressorEnabled,
+    lowLatencyEnabled:
+      typeof partial?.lowLatencyEnabled === 'boolean'
+        ? partial.lowLatencyEnabled
+        : base.lowLatencyEnabled,
   };
 }
 
@@ -270,6 +318,32 @@ function defaultAudioElementFactory(): HiddenAudioElementLike {
   return el as unknown as HiddenAudioElementLike;
 }
 
+/** Zero-latency safety clipper: linear up to the knee, then saturates below full scale. */
+export function createSoftClipCurve(): Float32Array<ArrayBuffer> {
+  const curve = new Float32Array(new ArrayBuffer(SOFT_CLIP_CURVE_SIZE * 4));
+  const headroom = 1 - SOFT_CLIP_KNEE;
+  for (let i = 0; i < SOFT_CLIP_CURVE_SIZE; i += 1) {
+    const x = (i / (SOFT_CLIP_CURVE_SIZE - 1)) * 2 - 1;
+    const magnitude = Math.abs(x);
+    const shaped =
+      magnitude <= SOFT_CLIP_KNEE
+        ? magnitude
+        : SOFT_CLIP_KNEE + headroom * Math.tanh((magnitude - SOFT_CLIP_KNEE) / headroom);
+    curve[i] = Math.sign(x) * shaped;
+  }
+  return curve;
+}
+
+async function defaultLoadGateWorklet(ctx: AudioContextLike): Promise<GateNodeFactory | null> {
+  const nativeContext = ctx as unknown as AudioContext;
+  if (!nativeContext.audioWorklet || typeof AudioWorkletNode === 'undefined') {
+    return null;
+  }
+  await nativeContext.audioWorklet.addModule(GATE_WORKLET_URL);
+  return () =>
+    new AudioWorkletNode(nativeContext, GATE_WORKLET_NAME) as unknown as GateNodeLike;
+}
+
 export class AudioMixer {
   private readonly audioContextFactory: () => AudioContextLike;
   private readonly audioElementFactory: () => HiddenAudioElementLike;
@@ -282,6 +356,19 @@ export class AudioMixer {
   private antiFeedbackDsp: AntiFeedbackDspSettings;
   private masterVolume = 1;
 
+  private readonly loadGateWorklet: (ctx: AudioContextLike) => Promise<GateNodeFactory | null>;
+  private gateFactory: GateNodeFactory | null = null;
+  private gateReady: Promise<void> = Promise.resolve();
+  private tickListener: (() => void) | null = null;
+  private lastTickAtMs = 0;
+
+  private notchFilters: BiquadFilterNodeLike[] = [];
+  private softClipper: WaveShaperNodeLike | null = null;
+  private feedbackAnalyser: AnalyserNodeLike | null = null;
+  private feedbackSpectrum: Float32Array<ArrayBuffer> | null = null;
+  private feedbackDetector: FeedbackDetector | null = null;
+  private readonly notches = new NotchAllocator();
+
   private readonly channels = new Map<string, PeerChannel>();
   private readonly peerSettings = new Map<string, PeerGainSetting>();
 
@@ -291,6 +378,25 @@ export class AudioMixer {
     this.compressorSettings = normalizeCompressorSettings(options.initialCompressorSettings);
     this.antiFeedbackDsp = normalizeAntiFeedbackDsp(options.initialAntiFeedbackDsp);
     this.onStateChange = options.onStateChange;
+    this.loadGateWorklet = options.loadGateWorklet ?? defaultLoadGateWorklet;
+  }
+
+  /** Resolves once the noise gate worklet has loaded (or the fallback gate was kept). */
+  public whenGateReady(): Promise<void> {
+    return this.gateReady;
+  }
+
+  /** Called from the audio thread's reports, independent of the UI paint loop. */
+  public setTickListener(listener: (() => void) | null): void {
+    this.tickListener = listener;
+  }
+
+  public resetFeedbackNotches(): void {
+    this.notches.clear();
+    this.feedbackDetector?.reset();
+    for (const filter of this.notchFilters) {
+      filter.gain.value = 0;
+    }
   }
 
   public getContextState(): AudioContextState {
@@ -302,8 +408,16 @@ export class AudioMixer {
   }
 
   public setAntiFeedbackDsp(partial: Partial<AntiFeedbackDspSettings>): AntiFeedbackDspSettings {
-    const next = normalizeAntiFeedbackDsp(partial, this.antiFeedbackDsp);
+    const previous = this.antiFeedbackDsp;
+    const next = normalizeAntiFeedbackDsp(partial, previous);
     this.antiFeedbackDsp = next;
+
+    if (!next.feedbackSuppressorEnabled) {
+      this.resetFeedbackNotches();
+    }
+    if (next.lowLatencyEnabled !== previous.lowLatencyEnabled) {
+      this.routeMasterOutput();
+    }
 
     if (this.ctx) {
       const now = this.ctx.currentTime;
@@ -313,6 +427,10 @@ export class AudioMixer {
         }
         const setting = this.peerSettings.get(clientId);
         const isMuted = setting?.muted ?? false;
+        if (channel.gateNode) {
+          this.configureGateNode(channel.gateNode);
+          continue;
+        }
         if (!isMuted && !next.noiseGateEnabled) {
           channel.gateOpen = true;
           setSmoothParam(channel.gateGainNode.gain, 1, now, GATE_ATTACK_TIME_CONSTANT_SEC);
@@ -376,12 +494,25 @@ export class AudioMixer {
     compressor.attack.value = this.compressorSettings.attack;
     compressor.release.value = this.compressorSettings.release;
 
-    masterGain.connect(compressor);
-    compressor.connect(ctx.destination);
-
     this.ctx = ctx;
     this.masterGain = masterGain;
     this.compressor = compressor;
+    this.createFeedbackStage(ctx, masterGain);
+    this.createSoftClipper(ctx);
+    this.routeMasterOutput();
+    this.gateReady = this.loadGateWorklet(ctx)
+      .then((factory) => {
+        if (this.ctx !== ctx || !factory) {
+          return;
+        }
+        this.gateFactory = factory;
+        for (const channel of this.channels.values()) {
+          this.upgradeGate(channel);
+        }
+      })
+      .catch((error: unknown) => {
+        console.warn('[KaroSync Operator] Noise gate worklet unavailable, using fallback:', error);
+      });
     this.onStateChange?.(ctx.state);
     return ctx;
   }
@@ -449,7 +580,7 @@ export class AudioMixer {
     analyser.connect(gateGainNode);
     gateGainNode.connect(this.masterGain);
 
-    this.channels.set(clientId, {
+    const channel: PeerChannel = {
       clientId,
       source,
       highPassFilter,
@@ -457,11 +588,14 @@ export class AudioMixer {
       analyser,
       gateGainNode,
       gateOpen: initialGateOpen,
+      gateNode: null,
       lastAboveGateAtMs: 0,
       floatBuffer: new Float32Array(new ArrayBuffer(analyser.fftSize * 4)),
       byteBuffer: new Uint8Array(new ArrayBuffer(analyser.fftSize)),
       sinkElement,
-    });
+    };
+    this.channels.set(clientId, channel);
+    this.upgradeGate(channel);
 
     if (ctx.state === 'suspended') {
       void this.ensureRunning();
@@ -515,6 +649,10 @@ export class AudioMixer {
       const isMuted = setting?.muted ?? false;
 
       if (isMuted) {
+        if (channel.gateNode) {
+          levels.set(clientId, { rms: 0, peak: 0, normalized: 0, gateOpen: false });
+          continue;
+        }
         channel.gateOpen = false;
         if (this.ctx) {
           setSmoothParam(channel.gateGainNode.gain, 0, this.ctx.currentTime, RAMP_TIME_CONSTANT_SEC);
@@ -528,7 +666,9 @@ export class AudioMixer {
       const { rms, peak } = this.readAnalyserMetrics(channel);
       const normalized = Math.min(1, Math.pow(rms * 3.8, 0.85));
 
-      if (!this.antiFeedbackDsp.noiseGateEnabled) {
+      if (channel.gateNode) {
+        // The worklet owns the gate; channel.gateOpen mirrors its latest report
+      } else if (!this.antiFeedbackDsp.noiseGateEnabled) {
         channel.gateOpen = true;
       } else {
         const openThreshold = this.antiFeedbackDsp.noiseGateThreshold;
@@ -545,7 +685,7 @@ export class AudioMixer {
         }
       }
 
-      const gateTarget = channel.gateOpen ? 1 : 0;
+      const gateTarget = channel.gateNode || channel.gateOpen ? 1 : 0;
       const gateRamp = channel.gateOpen
         ? GATE_ATTACK_TIME_CONSTANT_SEC
         : GATE_RELEASE_TIME_CONSTANT_SEC;
@@ -562,8 +702,10 @@ export class AudioMixer {
       }
     }
 
+    this.runFeedbackSuppressor(nowMs);
+
     const compressorReductionDb =
-      this.compressor && Number.isFinite(this.compressor.reduction)
+      !this.isSoftClipping() && this.compressor && Number.isFinite(this.compressor.reduction)
         ? this.compressor.reduction
         : 0;
 
@@ -571,6 +713,7 @@ export class AudioMixer {
       levels,
       maxActiveRms,
       compressorReductionDb,
+      activeNotchesHz: this.notches.activeFrequencies(),
     };
   }
 
@@ -595,8 +738,23 @@ export class AudioMixer {
     } catch {
       // Ignore disconnect errors
     }
+    for (const node of [...this.notchFilters, this.softClipper, this.feedbackAnalyser]) {
+      try {
+        node?.disconnect();
+      } catch {
+        // Ignore disconnect errors
+      }
+    }
     this.masterGain = null;
     this.compressor = null;
+    this.notchFilters = [];
+    this.softClipper = null;
+    this.feedbackAnalyser = null;
+    this.feedbackSpectrum = null;
+    this.feedbackDetector = null;
+    this.gateFactory = null;
+    this.tickListener = null;
+    this.notches.clear();
 
     if (this.ctx) {
       const ctx = this.ctx;
@@ -608,6 +766,147 @@ export class AudioMixer {
       }
     }
     this.onStateChange?.('closed');
+  }
+
+  private createFeedbackStage(ctx: AudioContextLike, masterGain: GainNodeLike): void {
+    if (typeof ctx.createBiquadFilter !== 'function') {
+      return;
+    }
+    const analyser = ctx.createAnalyser();
+    if (typeof analyser.getFloatFrequencyData !== 'function') {
+      return;
+    }
+    analyser.fftSize = FEEDBACK_FFT_SIZE;
+    analyser.smoothingTimeConstant = 0.3;
+    masterGain.connect(analyser);
+
+    // Fixed chain of flat (0 dB) filters; detection only retunes them, no rewiring
+    for (let i = 0; i < NOTCH_COUNT; i += 1) {
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'peaking';
+      filter.Q.value = NOTCH_Q;
+      filter.gain.value = 0;
+      this.notchFilters[i - 1]?.connect(filter);
+      this.notchFilters.push(filter);
+    }
+    masterGain.connect(this.notchFilters[0]!);
+
+    this.feedbackAnalyser = analyser;
+    this.feedbackSpectrum = new Float32Array(new ArrayBuffer(analyser.frequencyBinCount * 4));
+    this.feedbackDetector = new FeedbackDetector({
+      sampleRate: ctx.sampleRate ?? DEFAULT_SAMPLE_RATE,
+      fftSize: FEEDBACK_FFT_SIZE,
+    });
+  }
+
+  private createSoftClipper(ctx: AudioContextLike): void {
+    if (typeof ctx.createWaveShaper !== 'function') {
+      return;
+    }
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = createSoftClipCurve();
+    shaper.oversample = 'none';
+    this.softClipper = shaper;
+  }
+
+  private isSoftClipping(): boolean {
+    return this.antiFeedbackDsp.lowLatencyEnabled && this.softClipper !== null;
+  }
+
+  /** masterBus -> (compressor | soft clipper) -> destination */
+  private routeMasterOutput(): void {
+    const ctx = this.ctx;
+    const bus: AudioNodeLike | null =
+      this.notchFilters[this.notchFilters.length - 1] ?? this.masterGain;
+    if (!ctx || !bus || !this.compressor) {
+      return;
+    }
+    try {
+      bus.disconnect();
+      this.compressor.disconnect();
+      this.softClipper?.disconnect();
+    } catch {
+      // Nodes may not be connected yet
+    }
+    const output: AudioNodeLike = this.isSoftClipping() ? this.softClipper! : this.compressor;
+    bus.connect(output);
+    output.connect(ctx.destination);
+  }
+
+  private runFeedbackSuppressor(nowMs: number): void {
+    const analyser = this.feedbackAnalyser;
+    const spectrum = this.feedbackSpectrum;
+    const detector = this.feedbackDetector;
+    if (!this.antiFeedbackDsp.feedbackSuppressorEnabled || !analyser || !spectrum || !detector) {
+      return;
+    }
+
+    for (const change of this.notches.release(nowMs)) {
+      this.applyNotch(change);
+    }
+    if (this.channels.size === 0) {
+      detector.reset();
+      return;
+    }
+
+    analyser.getFloatFrequencyData!(spectrum);
+    const howlHz = detector.process(spectrum, nowMs);
+    if (howlHz !== null) {
+      this.applyNotch(this.notches.add(howlHz, nowMs));
+    }
+  }
+
+  private applyNotch(assignment: NotchAssignment): void {
+    const filter = this.notchFilters[assignment.index];
+    if (!filter || !this.ctx) {
+      return;
+    }
+    const now = this.ctx.currentTime;
+    setSmoothParam(filter.frequency, assignment.frequencyHz, now);
+    setSmoothParam(filter.gain, assignment.gainDb, now);
+  }
+
+  private upgradeGate(channel: PeerChannel): void {
+    if (!this.gateFactory || channel.gateNode || !this.masterGain) {
+      return;
+    }
+    let node: GateNodeLike;
+    try {
+      node = this.gateFactory();
+    } catch {
+      return;
+    }
+    node.port.onmessage = (event) => {
+      const message = event.data as { type?: string; gateOpen?: boolean } | null;
+      if (message?.type !== 'gate') {
+        return;
+      }
+      const muted = this.peerSettings.get(channel.clientId)?.muted ?? false;
+      channel.gateOpen = !muted && message.gateOpen === true;
+      const nowMs = Date.now();
+      if (nowMs - this.lastTickAtMs >= MIN_TICK_INTERVAL_MS) {
+        this.lastTickAtMs = nowMs;
+        this.tickListener?.();
+      }
+    };
+    this.configureGateNode(node);
+
+    // analyser -> worklet gate -> gateGainNode (held at unity) -> masterGain
+    channel.analyser.disconnect();
+    channel.analyser.connect(node);
+    node.connect(channel.gateGainNode);
+    channel.gateGainNode.gain.value = 1;
+    channel.gateNode = node;
+    channel.gateOpen = false;
+  }
+
+  private configureGateNode(node: GateNodeLike): void {
+    node.port.postMessage({
+      type: 'config',
+      enabled: this.antiFeedbackDsp.noiseGateEnabled,
+      threshold: this.antiFeedbackDsp.noiseGateThreshold,
+      holdMs: this.antiFeedbackDsp.noiseGateHoldMs,
+    });
   }
 
   private getOrCreateSetting(clientId: string): PeerGainSetting {
@@ -650,6 +949,15 @@ export class AudioMixer {
       existing.gateGainNode.disconnect();
     } catch {
       // Ignore disconnect errors
+    }
+    if (existing.gateNode) {
+      try {
+        existing.gateNode.port.onmessage = null;
+        existing.gateNode.port.postMessage({ type: 'dispose' });
+        existing.gateNode.disconnect();
+      } catch {
+        // Ignore cleanup errors
+      }
     }
     if (existing.sinkElement) {
       try {

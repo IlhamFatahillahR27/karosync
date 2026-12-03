@@ -11,6 +11,7 @@ import {
   detectMixedContentQrWarning,
   getDefaultSettings,
 } from './config';
+import { describePeerLatency } from './latency';
 import type {
   OperatorSession,
   OperatorState,
@@ -28,6 +29,7 @@ interface PeerCardRefs {
   nameEl: HTMLElement;
   statusPill: HTMLElement;
   routeEl: HTMLElement;
+  latencyWarningEl: HTMLElement;
   vuFill: HTMLElement;
   vuPeakDot: HTMLElement;
   gatePill: HTMLElement;
@@ -170,6 +172,10 @@ export class KaroSyncOperatorUI {
   private readonly noiseGateToggle: HTMLInputElement;
   private readonly noiseGateSlider: HTMLInputElement;
   private readonly noiseGateValue: HTMLElement;
+  private readonly feedbackToggle: HTMLInputElement;
+  private readonly lowLatencyToggle: HTMLInputElement;
+  private readonly notchStatus: HTMLElement;
+  private readonly notchResetBtn: HTMLButtonElement;
   private readonly presetButtons: Map<BuiltInCompressorPresetId, HTMLButtonElement>;
   private readonly limiterThresholdSlider: HTMLInputElement;
   private readonly limiterThresholdValue: HTMLElement;
@@ -574,6 +580,45 @@ export class KaroSyncOperatorUI {
                 </div>
               </div>
 
+              <!-- Feedback suppressor & low latency -->
+              <div class="mt-2.5 space-y-2 border-b border-slate-800/90 pb-2.5">
+                <label class="flex items-center justify-between gap-2 text-[11px] text-slate-200 cursor-pointer select-none">
+                  <div>
+                    <span class="font-semibold">Penekan Feedback Otomatis</span>
+                    <p class="text-[10px] text-slate-500">Potong frekuensi melengking dengan notch filter</p>
+                  </div>
+                  <input
+                    id="feedback-suppressor-toggle"
+                    type="checkbox"
+                    checked
+                    class="h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-900 accent-violet-500"
+                  />
+                </label>
+
+                <div class="flex items-center justify-between gap-2 text-[10px]">
+                  <span id="notch-status" class="font-mono text-slate-400">Belum ada frekuensi dipotong</span>
+                  <button
+                    id="notch-reset-btn"
+                    type="button"
+                    class="shrink-0 rounded-md border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-semibold text-slate-300 transition hover:border-violet-500/60 cursor-pointer"
+                  >
+                    Reset
+                  </button>
+                </div>
+
+                <label class="flex items-center justify-between gap-2 text-[11px] text-slate-200 cursor-pointer select-none">
+                  <div>
+                    <span class="font-semibold">Mode Delay Rendah</span>
+                    <p class="text-[10px] text-slate-500">Ganti limiter dengan soft-clipper (hemat ±6 ms)</p>
+                  </div>
+                  <input
+                    id="low-latency-toggle"
+                    type="checkbox"
+                    class="h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-900 accent-violet-500"
+                  />
+                </label>
+              </div>
+
               <div class="mt-2.5 grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
@@ -615,7 +660,7 @@ export class KaroSyncOperatorUI {
                   class="karo-slider mt-1.5 w-full"
                 />
                 <p class="mt-1 text-[10px] leading-snug text-slate-500">
-                  Pilih <strong>TV Safe (-22 dB)</strong> untuk mencegah vokal pecah atau feedback di speaker TV HDMI.
+                  <strong>TV Safe (-22 dB)</strong> mencegah vokal pecah, tetapi limiter ikut menguatkan suara pelan. Jika feedback, pilih <strong>Stage</strong> atau Mode Delay Rendah.
                 </p>
               </div>
             </div>
@@ -719,6 +764,10 @@ export class KaroSyncOperatorUI {
     this.noiseGateToggle = this.requireEl('#noise-gate-toggle');
     this.noiseGateSlider = this.requireEl('#noise-gate-slider');
     this.noiseGateValue = this.requireEl('#noise-gate-value');
+    this.feedbackToggle = this.requireEl('#feedback-suppressor-toggle');
+    this.lowLatencyToggle = this.requireEl('#low-latency-toggle');
+    this.notchStatus = this.requireEl('#notch-status');
+    this.notchResetBtn = this.requireEl('#notch-reset-btn');
     this.presetButtons = new Map<BuiltInCompressorPresetId, HTMLButtonElement>([
       ['tv_safe', this.requireEl('[data-compressor-preset="tv_safe"]')],
       ['balanced', this.requireEl('[data-compressor-preset="balanced"]')],
@@ -822,6 +871,18 @@ export class KaroSyncOperatorUI {
 
     this.noiseGateToggle.addEventListener('change', () => {
       this.session.setNoiseGateEnabled(this.noiseGateToggle.checked);
+    });
+
+    this.feedbackToggle.addEventListener('change', () => {
+      this.session.setFeedbackSuppressorEnabled(this.feedbackToggle.checked);
+    });
+
+    this.lowLatencyToggle.addEventListener('change', () => {
+      this.session.setLowLatencyEnabled(this.lowLatencyToggle.checked);
+    });
+
+    this.notchResetBtn.addEventListener('click', () => {
+      this.session.resetFeedbackNotches();
     });
 
     this.noiseGateSlider.addEventListener('input', () => {
@@ -1074,6 +1135,14 @@ export class KaroSyncOperatorUI {
       ? `${(state.antiFeedback.noiseGateThreshold * 100).toFixed(1)}%`
       : 'OFF';
 
+    this.feedbackToggle.checked = state.antiFeedback.feedbackSuppressorEnabled;
+    const lowLatency = state.antiFeedback.lowLatencyEnabled;
+    this.lowLatencyToggle.checked = lowLatency;
+    this.limiterThresholdSlider.disabled = lowLatency;
+    for (const button of this.presetButtons.values()) {
+      button.disabled = lowLatency;
+    }
+
     for (const [presetId, button] of this.presetButtons.entries()) {
       const active = state.compressorPreset === presetId;
       button.className = active
@@ -1094,10 +1163,10 @@ export class KaroSyncOperatorUI {
     this.masterVocalValue.textContent = `${masterPct}%`;
 
     this.micsEmptyState.classList.toggle('hidden', state.peers.length > 0);
-    this.reconcilePeerCards(state.peers);
+    this.reconcilePeerCards(state.peers, state.audioLatencyMs);
   }
 
-  private reconcilePeerCards(peers: PeerMicState[]): void {
+  private reconcilePeerCards(peers: PeerMicState[], outputLatencyMs: number | null = null): void {
     const activeIds = new Set(peers.map((p) => p.clientId));
 
     // Remove departed peer cards
@@ -1116,7 +1185,7 @@ export class KaroSyncOperatorUI {
         this.peerCards.set(peer.clientId, refs);
         this.micsListEl.appendChild(refs.card);
       }
-      this.updatePeerCard(refs, peer);
+      this.updatePeerCard(refs, peer, outputLatencyMs);
     }
   }
 
@@ -1133,6 +1202,7 @@ export class KaroSyncOperatorUI {
             <span data-role="status" class="shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold"></span>
           </div>
           <p data-role="route" class="mt-0.5 text-[10px] text-slate-400"></p>
+          <p data-role="latency-warning" class="mt-0.5 hidden text-[10px] leading-snug text-amber-300"></p>
         </div>
         <div class="flex shrink-0 items-center gap-1">
           <button
@@ -1199,6 +1269,7 @@ export class KaroSyncOperatorUI {
     const nameEl = card.querySelector<HTMLElement>('[data-role="name"]')!;
     const statusPill = card.querySelector<HTMLElement>('[data-role="status"]')!;
     const routeEl = card.querySelector<HTMLElement>('[data-role="route"]')!;
+    const latencyWarningEl = card.querySelector<HTMLElement>('[data-role="latency-warning"]')!;
     const vuFill = card.querySelector<HTMLElement>('[data-role="vu-fill"]')!;
     const vuPeakDot = card.querySelector<HTMLElement>('[data-role="vu-peak"]')!;
     const gatePill = card.querySelector<HTMLElement>('[data-role="gate-pill"]')!;
@@ -1230,6 +1301,7 @@ export class KaroSyncOperatorUI {
       nameEl,
       statusPill,
       routeEl,
+      latencyWarningEl,
       vuFill,
       vuPeakDot,
       gatePill,
@@ -1241,19 +1313,30 @@ export class KaroSyncOperatorUI {
     };
   }
 
-  private updatePeerCard(refs: PeerCardRefs, peer: PeerMicState): void {
+  private updatePeerCard(
+    refs: PeerCardRefs,
+    peer: PeerMicState,
+    outputLatencyMs: number | null,
+  ): void {
     refs.nameEl.textContent = peer.name;
 
     const badge = getPeerStatusBadge(peer);
     refs.statusPill.textContent = badge.label;
     refs.statusPill.className = `shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${badge.className}`;
 
+    let latencyWarning = '';
     if (peer.routeInfo) {
-      refs.routeEl.textContent = peer.routeInfo.label;
+      const latency = describePeerLatency(peer.routeInfo, outputLatencyMs);
+      refs.routeEl.textContent = latency.summary;
+      refs.routeEl.title = latency.detail;
+      latencyWarning = latency.warnings.join(' ');
     } else {
       refs.routeEl.textContent =
         peer.connectionState === 'connected' ? 'WebRTC P2P' : 'Menyiapkan jalur audio...';
+      refs.routeEl.title = '';
     }
+    refs.latencyWarningEl.textContent = latencyWarning;
+    refs.latencyWarningEl.classList.toggle('hidden', latencyWarning === '');
 
     const pct = Math.round(peer.volume * 100);
     if (document.activeElement !== refs.volumeSlider) {
@@ -1313,6 +1396,15 @@ export class KaroSyncOperatorUI {
         this.limiterBadge.textContent = 'DSP · Limiter';
         this.limiterBadge.className =
           'rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-300 transition hover:border-emerald-400/60 cursor-pointer';
+      }
+
+      const notches = snapshot.activeNotchesHz ?? [];
+      const notchText =
+        notches.length > 0
+          ? `Dipotong: ${notches.map((hz) => `${hz} Hz`).join(', ')}`
+          : 'Belum ada frekuensi dipotong';
+      if (this.notchStatus.textContent !== notchText) {
+        this.notchStatus.textContent = notchText;
       }
 
       this.rafId = requestAnimationFrame(tick);

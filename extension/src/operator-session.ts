@@ -121,6 +121,8 @@ export interface AudioMixerLike {
   setAntiFeedbackDsp?(partial: Partial<AntiFeedbackDspSettings>): AntiFeedbackDspSettings;
   getOutputLatencyMs?(): number | null;
   sampleLevels(nowMs?: number): MixerSampleSnapshot;
+  setTickListener?(listener: (() => void) | null): void;
+  resetFeedbackNotches?(): void;
   removePeer(clientId: string): void;
   dispose(): Promise<void>;
 }
@@ -247,6 +249,13 @@ export class OperatorSession {
       },
       peers: [],
     };
+
+    // Ducking and feedback detection keep running while the panel is not painting
+    this.audioMixer.setTickListener?.(() => {
+      if (!this.disposed) {
+        this.sampleMeters();
+      }
+    });
   }
 
   public getState(): OperatorState {
@@ -623,6 +632,26 @@ export class OperatorSession {
     const applied =
       this.audioMixer.setAntiFeedbackDsp?.({ noiseGateEnabled: enabled }) ??
       normalizeAntiFeedbackDsp({ noiseGateEnabled: enabled }, this.state.antiFeedback);
+    saveAntiFeedbackDsp(applied);
+    this.updateState({ antiFeedback: applied });
+  }
+
+  public setFeedbackSuppressorEnabled(enabled: boolean): void {
+    this.applyAntiFeedback({ feedbackSuppressorEnabled: enabled });
+  }
+
+  public setLowLatencyEnabled(enabled: boolean): void {
+    this.applyAntiFeedback({ lowLatencyEnabled: enabled });
+  }
+
+  public resetFeedbackNotches(): void {
+    this.audioMixer.resetFeedbackNotches?.();
+  }
+
+  private applyAntiFeedback(partial: Partial<AntiFeedbackDspSettings>): void {
+    const applied =
+      this.audioMixer.setAntiFeedbackDsp?.(partial) ??
+      normalizeAntiFeedbackDsp(partial, this.state.antiFeedback);
     saveAntiFeedbackDsp(applied);
     this.updateState({ antiFeedback: applied });
   }

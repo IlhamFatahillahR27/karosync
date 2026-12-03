@@ -12,6 +12,7 @@ export interface RouteInfo {
   candidateType: 'host' | 'srflx' | 'prflx' | 'relay' | 'unknown';
   label: string;
   rttMs: number | null;
+  jitterBufferMs: number | null;
 }
 
 export interface DataChannelLike {
@@ -71,6 +72,11 @@ export interface WebRtcReceiverManagerOptions {
   callbacks: WebRtcReceiverCallbacks;
 }
 
+interface JitterTotals {
+  delaySeconds: number;
+  emittedCount: number;
+}
+
 interface PeerEntry {
   clientId: string;
   pc: PeerConnectionLike;
@@ -79,6 +85,8 @@ interface PeerEntry {
   hostMuted: boolean;
   lastReportedState: RTCPeerConnectionState;
   statsTimer: ReturnType<typeof setTimeout> | null;
+  jitterTotals: JitterTotals | null;
+  jitterBufferMs: number | null;
   closed: boolean;
 }
 
@@ -142,12 +150,15 @@ export function preferLowLatencyOpusSdp(sdp: string | undefined): string | undef
   }
 
   if (!hasPtime || !hasMinPtime) {
-    const audioIdx = updated.findIndex((line) => line.startsWith('m=audio '));
-    if (audioIdx >= 0) {
+    const anchorIdx = updated.findIndex(
+      (line) =>
+        line.startsWith(fmtpPrefix) || line.startsWith(`a=rtpmap:${payloadType} `),
+    );
+    if (anchorIdx >= 0) {
       const insertLines: string[] = [];
       if (!hasMinPtime) insertLines.push('a=minptime:10');
       if (!hasPtime) insertLines.push('a=ptime:10');
-      updated.splice(audioIdx + 1, 0, ...insertLines);
+      updated.splice(anchorIdx + 1, 0, ...insertLines);
     }
   }
 
@@ -234,6 +245,8 @@ export class WebRtcReceiverManager {
       hostMuted: false,
       lastReportedState: 'new',
       statsTimer: null,
+      jitterTotals: null,
+      jitterBufferMs: null,
       closed: false,
     };
 
@@ -475,7 +488,7 @@ export class WebRtcReceiverManager {
       return;
     }
     this.stopStatsPolling(entry);
-    void this.pollConnectionRoute(entry, true);
+    void this.pollConnectionRoute(entry);
   }
 
   private stopStatsPolling(entry: PeerEntry): void {
@@ -485,7 +498,34 @@ export class WebRtcReceiverManager {
     }
   }
 
-  private async pollConnectionRoute(entry: PeerEntry, allowRetry = false): Promise<void> {
+  private scheduleStatsPoll(entry: PeerEntry): void {
+    if (entry.closed || entry.lastReportedState !== 'connected') {
+      return;
+    }
+    this.stopStatsPolling(entry);
+    entry.statsTimer = setTimeout(() => {
+      entry.statsTimer = null;
+      void this.pollConnectionRoute(entry);
+    }, this.statsPollIntervalMs);
+  }
+
+  // Average jitter buffer delay since the previous poll (WebRTC reports running totals)
+  private updateJitterBuffer(entry: PeerEntry, report: Record<string, unknown>): void {
+    const delaySeconds = report.jitterBufferDelay;
+    const emittedCount = report.jitterBufferEmittedCount;
+    if (typeof delaySeconds !== 'number' || typeof emittedCount !== 'number') {
+      return;
+    }
+    const previous = entry.jitterTotals ?? { delaySeconds: 0, emittedCount: 0 };
+    const emitted = emittedCount - previous.emittedCount;
+    if (emitted > 0) {
+      const averageSeconds = (delaySeconds - previous.delaySeconds) / emitted;
+      entry.jitterBufferMs = Math.max(0, Math.round(averageSeconds * 1000));
+    }
+    entry.jitterTotals = { delaySeconds, emittedCount };
+  }
+
+  private async pollConnectionRoute(entry: PeerEntry): Promise<void> {
     if (entry.closed || !this.callbacks.onRouteInfoChange) {
       return;
     }
@@ -499,7 +539,9 @@ export class WebRtcReceiverManager {
       const localCandidates = new Map<string, Record<string, unknown>>();
 
       stats.forEach((report) => {
-        if (report.type === 'local-candidate' && typeof report.id === 'string') {
+        if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+          this.updateJitterBuffer(entry, report);
+        } else if (report.type === 'local-candidate' && typeof report.id === 'string') {
           localCandidates.set(report.id, report);
         } else if (
           report.type === 'candidate-pair' &&
@@ -512,12 +554,7 @@ export class WebRtcReceiverManager {
       });
 
       if (!activePair) {
-        if (allowRetry && !entry.closed && this.statsPollIntervalMs > 0) {
-          entry.statsTimer = setTimeout(() => {
-            entry.statsTimer = null;
-            void this.pollConnectionRoute(entry, false);
-          }, this.statsPollIntervalMs);
-        }
+        this.scheduleStatsPoll(entry);
         return;
       }
 
@@ -547,9 +584,12 @@ export class WebRtcReceiverManager {
         candidateType,
         label: mapCandidateTypeLabel(candidateType),
         rttMs: rttSeconds !== null ? Math.round(rttSeconds * 1000) : null,
+        jitterBufferMs: entry.jitterBufferMs,
       });
+      this.scheduleStatsPoll(entry);
     } catch {
       // Ignore transient WebRTC stats errors
+      this.scheduleStatsPoll(entry);
     }
   }
 

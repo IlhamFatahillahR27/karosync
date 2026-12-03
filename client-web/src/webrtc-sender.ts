@@ -120,12 +120,15 @@ export function preferLowLatencyOpusSdp(sdp: string | undefined): string | undef
   }
 
   if (!hasPtime || !hasMinPtime) {
-    const audioIdx = updated.findIndex((line) => line.startsWith('m=audio '));
-    if (audioIdx >= 0) {
+    const anchorIdx = updated.findIndex(
+      (line) =>
+        line.startsWith(fmtpPrefix) || line.startsWith(`a=rtpmap:${payloadType} `),
+    );
+    if (anchorIdx >= 0) {
       const insertLines: string[] = [];
       if (!hasMinPtime) insertLines.push('a=minptime:10');
       if (!hasPtime) insertLines.push('a=ptime:10');
-      updated.splice(audioIdx + 1, 0, ...insertLines);
+      updated.splice(anchorIdx + 1, 0, ...insertLines);
     }
   }
 
