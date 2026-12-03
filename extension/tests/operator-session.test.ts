@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { SavedRoom } from '../src/config';
 import type { HostSignalingOptions } from '../src/host-signaling';
 import {
   OperatorSession,
@@ -201,4 +202,131 @@ describe('OperatorSession', () => {
     await session.dispose();
     expect(fakeMixer.dispose).toHaveBeenCalledTimes(1);
   });
+
+  it('restores the saved room after the panel reopens and keeps mic settings', async () => {
+    let saved: SavedRoom | null = {
+      roomId: 'K7M2PX',
+      hostToken: 'secret',
+      signalingUrl: 'ws://localhost:8080',
+      peers: { c1: { volume: 0.5, hostMuted: true } },
+    };
+    let options: HostSignalingOptions | null = null;
+    const closeRoom = vi.fn(() => true);
+    const webrtc: WebRtcReceiverLike = {
+      ensurePeer: vi.fn(),
+      handleIncomingSignal: vi.fn(async () => undefined),
+      setHostMute: vi.fn(),
+      removePeer: vi.fn(),
+      closeAll: vi.fn(),
+    };
+    const session = new OperatorSession({
+      initialSettings: {
+        signalingUrl: 'ws://localhost:8080',
+        clientBaseUrl: 'https://mic.karosync.app',
+        includeWsInQr: true,
+      },
+      youtubePollIntervalMs: 0,
+      roomStore: {
+        load: () => saved,
+        save: (room) => {
+          saved = room;
+        },
+        clear: () => {
+          saved = null;
+        },
+      },
+      createSignalingClient: (opts) => {
+        options = opts;
+        return {
+          connect: vi.fn(),
+          sendSignal: vi.fn(() => true),
+          kickClient: vi.fn(() => true),
+          closeRoom,
+          disconnect: vi.fn(),
+        };
+      },
+      createWebRtcManager: () => webrtc,
+      youtubeController: {
+        getStatus: vi.fn(async () => null),
+        setVolume: vi.fn(async () => null),
+      },
+      audioMixer: {
+        getContextState: () => 'running',
+        ensureRunning: async () => 'running',
+        attachStream: vi.fn(),
+        setPeerVolume: vi.fn(),
+        setPeerMuted: vi.fn(),
+        setMasterVolume: vi.fn(),
+        sampleLevels: () => ({ levels: new Map(), maxActiveRms: 0, compressorReductionDb: 0 }),
+        removePeer: vi.fn(),
+        dispose: async () => undefined,
+      },
+    });
+
+    session.restoreRoom();
+    expect(options!.resume).toEqual({ roomId: 'K7M2PX', hostToken: 'secret' });
+    options!.callbacks.onRoomResumed!({
+      type: 'ROOM_RESUMED',
+      roomId: 'K7M2PX',
+      clients: [{ clientId: 'c1', clientName: 'Siti' }],
+    });
+    expect(session.getState().roomStatus).toBe('live');
+    expect(session.getState().peers[0]).toMatchObject({ volume: 0.5, hostMuted: true });
+    expect(webrtc.setHostMute).toHaveBeenCalledWith('c1', true);
+
+    // Closing the panel keeps the room resumable
+    await session.dispose();
+    expect(closeRoom).not.toHaveBeenCalled();
+    expect(saved).not.toBeNull();
+  });
+
+  it('forgets a saved room the server no longer has', () => {
+    const clear = vi.fn();
+    let options: HostSignalingOptions | null = null;
+    const session = new OperatorSession({
+      initialSettings: {
+        signalingUrl: 'ws://localhost:8080',
+        clientBaseUrl: 'https://mic.karosync.app',
+        includeWsInQr: true,
+      },
+      youtubePollIntervalMs: 0,
+      roomStore: {
+        load: () => ({
+          roomId: 'GONE22',
+          hostToken: 'secret',
+          signalingUrl: 'ws://localhost:8080',
+          peers: {},
+        }),
+        save: vi.fn(),
+        clear,
+      },
+      audioMixer: {
+        getContextState: () => 'running',
+        ensureRunning: async () => 'running',
+        attachStream: vi.fn(),
+        setPeerVolume: vi.fn(),
+        setPeerMuted: vi.fn(),
+        setMasterVolume: vi.fn(),
+        sampleLevels: () => ({ levels: new Map(), maxActiveRms: 0, compressorReductionDb: 0 }),
+        removePeer: vi.fn(),
+        dispose: async () => undefined,
+      },
+      createSignalingClient: (opts) => {
+        options = opts;
+        return {
+          connect: vi.fn(),
+          sendSignal: vi.fn(() => true),
+          kickClient: vi.fn(() => true),
+          disconnect: vi.fn(),
+        };
+      },
+    });
+
+    session.restoreRoom();
+    options!.callbacks.onError('ROOM_NOT_FOUND', 'Room not found.');
+    expect(clear).toHaveBeenCalled();
+    expect(session.getState().roomStatus).toBe('error');
+    expect(session.getState().roomId).toBeNull();
+  });
 });
+

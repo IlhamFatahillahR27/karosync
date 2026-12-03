@@ -193,6 +193,7 @@ describe('Cross-Workspace E2E Integration (Signaling + Client Mic + Extension Op
 
   it('connects Operator and multiple Mic Clients end-to-end with WebRTC signaling, DataChannel mute sync, kick, and room close', async () => {
     let createdRoomId = '';
+    let hostToken = '';
     const joinedPeers: Array<{ clientId: string; clientName: string }> = [];
     const leftPeers: Array<{ clientId: string; reason: string }> = [];
     const receivedStreams = new Map<string, MediaStream>();
@@ -237,6 +238,7 @@ describe('Cross-Workspace E2E Integration (Signaling + Client Mic + Extension Op
       callbacks: {
         onRoomCreated: (msg) => {
           createdRoomId = msg.roomId;
+          hostToken = msg.hostToken ?? '';
         },
         onClientJoined: (msg) => {
           joinedPeers.push({ clientId: msg.clientId, clientName: msg.clientName });
@@ -358,6 +360,7 @@ describe('Cross-Workspace E2E Integration (Signaling + Client Mic + Extension Op
     // 4. Client 2 ("Siti") joins concurrently
     let client2Id = '';
     let client2RoomClosedReason = '';
+    const client2Presence: boolean[] = [];
     const senderPc2 = new LinkedPeerConnection('sender');
     peerPairs.set('slot-2', {
       senderPc: senderPc2,
@@ -395,6 +398,9 @@ describe('Cross-Workspace E2E Integration (Signaling + Client Mic + Extension Op
         onRoomClosed: (msg) => {
           client2RoomClosedReason = msg.reason;
         },
+        onHostPresence: (away) => {
+          client2Presence.push(away);
+        },
         onError: (_code, message) => {
           throw new Error(`Unexpected client2 error: ${message}`);
         },
@@ -413,9 +419,36 @@ describe('Cross-Workspace E2E Integration (Signaling + Client Mic + Extension Op
     await waitFor(() => leftPeers.some((p) => p.clientId === client1Id && p.reason === 'kicked'));
     expect(receiverManager.getPeerCount()).toBe(1);
 
-    // 6. Operator closes room -> remaining Client 2 receives ROOM_CLOSED
+    // 6. Operator panel closes and reopens -> same room, mics still listed
     hostSignaling.disconnect();
-    await waitFor(() => client2RoomClosedReason === 'Host disconnected');
+    await waitFor(() => client2Presence.at(-1) === true);
+
+    let resumedClients: string[] = [];
+    hostSignaling = new HostSignalingClient({
+      url: wsProxyUrl,
+      resume: { roomId: createdRoomId, hostToken },
+      callbacks: {
+        onRoomCreated: () => undefined,
+        onRoomResumed: (msg) => {
+          resumedClients = msg.clients.map((client) => client.clientId);
+        },
+        onClientJoined: () => undefined,
+        onClientLeft: () => undefined,
+        onSignal: () => undefined,
+        onError: (_code, message) => {
+          throw new Error(`Unexpected resume error: ${message}`);
+        },
+        onClose: () => undefined,
+      },
+    });
+    hostSignaling.connect();
+    await waitFor(() => resumedClients.includes(client2Id) && client2Presence.at(-1) === false);
+    expect(client2RoomClosedReason).toBe('');
+
+    // 7. Operator closes room explicitly -> remaining Client 2 receives ROOM_CLOSED
+    hostSignaling.closeRoom();
+    await waitFor(() => client2RoomClosedReason === 'Closed by host');
+    hostSignaling.disconnect();
 
     client1Sender?.close();
     client2Sender?.close();

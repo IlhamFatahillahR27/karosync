@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { RoomManager } from '../src/room-manager.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { createSignalingServer, type SignalingServerInstance } from '../src/server.js';
 import {
@@ -95,6 +96,7 @@ describe('KaroSync Signaling Server (Phase 1)', () => {
 
   beforeEach(async () => {
     server = createSignalingServer({
+      hostGraceMs: 0,
       host: '127.0.0.1',
       port: 0,
       maxClientsPerRoom: 2,
@@ -504,3 +506,80 @@ describe('KaroSync Signaling Server (Phase 1)', () => {
     }
   });
 });
+
+describe('RoomManager host recovery', () => {
+  class FakeSocket {
+    public readyState = 1;
+    public sent: Array<Record<string, unknown>> = [];
+    public closeCode: number | null = null;
+    public send(data: string): void {
+      this.sent.push(JSON.parse(data) as Record<string, unknown>);
+    }
+    public close(code: number): void {
+      this.closeCode = code;
+      this.readyState = 3;
+    }
+  }
+
+  const MIC_ID = '0b6f3c1e-8d2a-4f5b-9c7e-1a2b3c4d5e6f';
+
+  function setup(hostGraceMs: number) {
+    const manager = new RoomManager({ hostGraceMs, maxClientsPerRoom: 1 });
+    const connect = () => new FakeSocket();
+    const say = (socket: FakeSocket, message: object) =>
+      manager.handleRawMessage(socket as unknown as WebSocket, JSON.stringify(message));
+    const drop = (socket: FakeSocket) =>
+      manager.handleDisconnect(socket as unknown as WebSocket);
+    const host = connect();
+    say(host, { type: 'CREATE_ROOM' });
+    const { roomId, hostToken } = host.sent[0] as { roomId: string; hostToken: string };
+    return { manager, connect, say, drop, host, roomId, hostToken };
+  }
+
+  it('keeps the room for the grace period, then closes it', () => {
+    vi.useFakeTimers();
+    try {
+      const { manager, connect, say, drop, host, roomId, hostToken } = setup(1000);
+      const mic = connect();
+      say(mic, { type: 'JOIN_ROOM', roomId, clientName: 'Budi' });
+      drop(host);
+      expect(mic.sent.at(-1)).toMatchObject({ type: 'HOST_AWAY' });
+
+      const intruder = connect();
+      say(intruder, { type: 'RESUME_ROOM', roomId, hostToken: 'wrong' });
+      expect(intruder.sent.at(-1)).toMatchObject({ code: 'FORBIDDEN' });
+
+      const reopened = connect();
+      say(reopened, { type: 'RESUME_ROOM', roomId, hostToken });
+      expect(reopened.sent[0]).toMatchObject({
+        type: 'ROOM_RESUMED',
+        clients: [{ clientName: 'Budi' }],
+      });
+      expect(mic.sent.at(-1)).toMatchObject({ type: 'HOST_RESUMED' });
+      vi.advanceTimersByTime(5000);
+      expect(manager.getRoom(roomId)).toBeDefined();
+
+      drop(reopened);
+      vi.advanceTimersByTime(1000);
+      expect(manager.getRoom(roomId)).toBeUndefined();
+      expect(mic.sent.at(-1)).toMatchObject({ type: 'ROOM_CLOSED' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('lets a rejoining mic replace its stale slot even when the room is full', () => {
+    const { manager, connect, say, host, roomId } = setup(1000);
+    const first = connect();
+    say(first, { type: 'JOIN_ROOM', roomId, clientName: 'Budi', resumeId: MIC_ID });
+    const second = connect();
+    say(second, { type: 'JOIN_ROOM', roomId, clientName: 'Budi', resumeId: MIC_ID });
+
+    expect(first.closeCode).toBe(4003);
+    expect(second.sent[0]).toMatchObject({ type: 'ROOM_JOINED', clientId: MIC_ID });
+    expect(host.sent.filter((m) => m.type === 'CLIENT_LEFT')).toHaveLength(0);
+    expect(manager.getRoom(roomId)!.clients.size).toBe(1);
+    manager.clear();
+  });
+});
+

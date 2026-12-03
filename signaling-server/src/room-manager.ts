@@ -4,6 +4,7 @@ import {
   HOST_PEER_ID,
   ROOM_ID_LENGTH,
   WS_CLOSE_KICKED,
+  WS_CLOSE_REPLACED,
   WS_CLOSE_ROOM_CLOSED,
   type ClientEntry,
   type ErrorCode,
@@ -11,6 +12,7 @@ import {
   type KickClientMessage,
   type OutgoingMessage,
   type RelayedSignalMessage,
+  type ResumeRoomMessage,
   type Room,
   type ServerStats,
   type SignalMessage,
@@ -23,15 +25,21 @@ const ROOM_ID_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 
 export interface RoomManagerOptions {
   maxClientsPerRoom?: number;
+  /** How long a room survives without its host. 0 closes it immediately. */
+  hostGraceMs?: number;
 }
+
+export const DEFAULT_HOST_GRACE_MS = 10 * 60 * 1000;
 
 export class RoomManager {
   private readonly rooms = new Map<string, Room>();
   private readonly socketMeta = new Map<WebSocket, SocketMeta>();
   private readonly maxClientsPerRoom: number;
+  private readonly hostGraceMs: number;
 
   constructor(options: RoomManagerOptions = {}) {
     this.maxClientsPerRoom = options.maxClientsPerRoom ?? 8;
+    this.hostGraceMs = options.hostGraceMs ?? DEFAULT_HOST_GRACE_MS;
   }
 
   public handleRawMessage(socket: WebSocket, rawText: string): void {
@@ -45,6 +53,12 @@ export class RoomManager {
     switch (msg.type) {
       case 'CREATE_ROOM':
         this.handleCreateRoom(socket);
+        break;
+      case 'RESUME_ROOM':
+        this.handleResumeRoom(socket, msg);
+        break;
+      case 'CLOSE_ROOM':
+        this.handleCloseRoom(socket);
         break;
       case 'JOIN_ROOM':
         this.handleJoinRoom(socket, msg);
@@ -79,6 +93,8 @@ export class RoomManager {
     const room: Room = {
       id: roomId,
       hostSocket: socket,
+      hostToken: randomBytes(24).toString('hex'),
+      hostGraceTimer: null,
       clients: new Map<string, ClientEntry>(),
       createdAt: Date.now(),
     };
@@ -89,7 +105,64 @@ export class RoomManager {
     this.send(socket, {
       type: 'ROOM_CREATED',
       roomId,
+      hostToken: room.hostToken,
     });
+  }
+
+  public handleResumeRoom(socket: WebSocket, msg: ResumeRoomMessage): void {
+    if (this.socketMeta.has(socket)) {
+      this.sendError(
+        socket,
+        'ALREADY_IN_ROOM',
+        'This connection is already associated with an active room.',
+      );
+      return;
+    }
+
+    const room = this.rooms.get(msg.roomId);
+    if (!room) {
+      this.sendError(socket, 'ROOM_NOT_FOUND', `Room "${msg.roomId}" was not found.`);
+      return;
+    }
+    if (room.hostToken !== msg.hostToken) {
+      this.sendError(socket, 'FORBIDDEN', 'Invalid host token for this room.');
+      return;
+    }
+
+    if (room.hostSocket) {
+      this.dropSocket(room.hostSocket, 'Host resumed from another connection');
+    }
+    this.clearHostGrace(room);
+    room.hostSocket = socket;
+    this.socketMeta.set(socket, { role: 'host', roomId: room.id });
+
+    this.send(socket, {
+      type: 'ROOM_RESUMED',
+      roomId: room.id,
+      clients: Array.from(room.clients.values(), (client) => ({
+        clientId: client.id,
+        clientName: client.name,
+      })),
+    });
+
+    // Sent after ROOM_RESUMED so the host knows each mic before its new offer arrives
+    for (const client of room.clients.values()) {
+      this.send(client.socket, { type: 'HOST_RESUMED', roomId: room.id });
+    }
+  }
+
+  public handleCloseRoom(socket: WebSocket): void {
+    const meta = this.socketMeta.get(socket);
+    if (!meta || meta.role !== 'host') {
+      this.sendError(socket, 'FORBIDDEN', 'Only the room host can close the room.');
+      return;
+    }
+
+    this.socketMeta.delete(socket);
+    const room = this.rooms.get(meta.roomId);
+    if (room) {
+      this.closeRoom(room, 'Closed by host');
+    }
   }
 
   public handleJoinRoom(socket: WebSocket, msg: JoinRoomMessage): void {
@@ -108,6 +181,13 @@ export class RoomManager {
       return;
     }
 
+    // A rejoining mic replaces its own stale entry, which may not have timed out yet
+    const stale = msg.resumeId ? room.clients.get(msg.resumeId) : undefined;
+    if (stale) {
+      room.clients.delete(stale.id);
+      this.dropSocket(stale.socket, 'Rejoined from another connection');
+    }
+
     if (room.clients.size >= this.maxClientsPerRoom) {
       this.sendError(
         socket,
@@ -117,7 +197,7 @@ export class RoomManager {
       return;
     }
 
-    const clientId = randomUUID();
+    const clientId = msg.resumeId ?? randomUUID();
     const clientEntry: ClientEntry = {
       id: clientId,
       name: msg.clientName,
@@ -138,6 +218,11 @@ export class RoomManager {
       clientId,
       clientName: clientEntry.name,
     });
+
+    if (!room.hostSocket) {
+      this.send(socket, { type: 'HOST_AWAY', roomId: room.id });
+      return;
+    }
 
     this.send(room.hostSocket, {
       type: 'CLIENT_JOINED',
@@ -279,10 +364,32 @@ export class RoomManager {
       return;
     }
 
-    // Host disconnected: tear down the entire room and notify all clients
+    if (room.hostSocket !== socket) {
+      return;
+    }
+
+    if (this.hostGraceMs <= 0) {
+      this.closeRoom(room, 'Host disconnected');
+      return;
+    }
+
+    // Keep the room so the operator can reopen the panel or recover from a network drop
+    room.hostSocket = null;
+    this.clearHostGrace(room);
+    room.hostGraceTimer = setTimeout(() => {
+      this.closeRoom(room, 'Host disconnected');
+    }, this.hostGraceMs);
+    room.hostGraceTimer.unref();
+
+    for (const client of room.clients.values()) {
+      this.send(client.socket, { type: 'HOST_AWAY', roomId: room.id });
+    }
+  }
+
+  private closeRoom(room: Room, closeReason: string): void {
+    this.clearHostGrace(room);
     this.rooms.delete(room.id);
 
-    const closeReason = 'Host disconnected';
     for (const client of room.clients.values()) {
       this.socketMeta.delete(client.socket);
       this.send(client.socket, {
@@ -320,8 +427,26 @@ export class RoomManager {
   }
 
   public clear(): void {
+    for (const room of this.rooms.values()) {
+      this.clearHostGrace(room);
+    }
     this.rooms.clear();
     this.socketMeta.clear();
+  }
+
+  private clearHostGrace(room: Room): void {
+    if (room.hostGraceTimer) {
+      clearTimeout(room.hostGraceTimer);
+      room.hostGraceTimer = null;
+    }
+  }
+
+  /** Detaches a superseded connection without announcing a departure. */
+  private dropSocket(socket: WebSocket, reason: string): void {
+    this.socketMeta.delete(socket);
+    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+      socket.close(WS_CLOSE_REPLACED, reason);
+    }
   }
 
   private generateUniqueRoomId(): string {
@@ -339,8 +464,8 @@ export class RoomManager {
     throw new Error('Failed to generate a unique room ID.');
   }
 
-  private send(socket: WebSocket, message: OutgoingMessage): void {
-    if (socket.readyState === WebSocket.OPEN) {
+  private send(socket: WebSocket | null, message: OutgoingMessage): void {
+    if (socket?.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify(message));
     }
   }

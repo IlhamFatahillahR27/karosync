@@ -2,6 +2,7 @@
 
 export const WS_CLOSE_KICKED = 4001;
 export const WS_CLOSE_ROOM_CLOSED = 4002;
+export const WS_CLOSE_REPLACED = 4003;
 
 export const MAX_CLIENT_NAME_LENGTH = 32;
 export const ROOM_ID_LENGTH = 6;
@@ -39,6 +40,8 @@ export interface JoinRoomMessage {
   type: 'JOIN_ROOM';
   roomId: string;
   clientName: string;
+  /** Previous clientId, sent when rejoining so the same mic slot is reused. */
+  resumeId?: string;
 }
 
 export interface SignalMessage {
@@ -85,6 +88,11 @@ export interface RoomClosedMessage {
   reason: string;
 }
 
+export interface HostPresenceMessage {
+  type: 'HOST_AWAY' | 'HOST_RESUMED';
+  roomId: string;
+}
+
 export interface ErrorMessage {
   type: 'ERROR';
   code: ErrorCode;
@@ -102,6 +110,7 @@ export type ServerToClientMessage =
   | RelayedSignalMessage
   | KickedMessage
   | RoomClosedMessage
+  | HostPresenceMessage
   | ErrorMessage
   | PongMessage;
 
@@ -286,6 +295,14 @@ export function parseServerMessage(rawText: string): ServerToClientMessage | nul
         roomId: parsed.roomId,
         reason: parsed.reason,
       };
+    }
+
+    case 'HOST_AWAY':
+    case 'HOST_RESUMED': {
+      if (typeof parsed.roomId !== 'string') {
+        return null;
+      }
+      return { type: parsed.type, roomId: parsed.roomId };
     }
 
     case 'ERROR': {

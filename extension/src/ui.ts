@@ -1025,7 +1025,8 @@ export class KaroSyncOperatorUI {
     this.activeRoomView.classList.toggle('flex', isLive);
 
     if (!isLive) {
-      const isConnecting = state.roomStatus === 'connecting';
+      // After a failed attempt the operator may give up on restoring and start fresh
+      const isConnecting = state.roomStatus === 'connecting' && !state.error;
       this.lobbyStatusDetail.textContent = isConnecting
         ? state.statusDetail
         : 'Buat session room terlebih dahulu untuk menampilkan QR Code, kontrol musik YouTube Master, dan mixer Active Mics.';

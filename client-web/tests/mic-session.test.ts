@@ -84,6 +84,7 @@ function createHarness() {
     signalingMock,
     webrtcMock,
     wakeLockMock,
+    getSignalingOptions: () => lastSignalingOptions!,
     getSignalingCallbacks: () => lastSignalingOptions!.callbacks,
     getWebRtcCallbacks: () => lastWebRtcOptions!.callbacks,
   };
@@ -227,4 +228,60 @@ describe('MicSession state machine', () => {
     expect(session.getState().error).toBe('Izin mikrofon ditolak.');
     expect(signalingMock.connect).not.toHaveBeenCalled();
   });
+
+  it('rejoins the same slot after a drop and waits while the operator is away', async () => {
+    vi.useFakeTimers();
+    try {
+      const harness = createHarness();
+      const { session, audioCapture, signalingMock, webrtcMock } = harness;
+      await session.connect({
+        roomId: 'K7M2PX',
+        clientName: 'Budi',
+        signalingUrl: 'ws://localhost:8080',
+      });
+      const joined = {
+        type: 'ROOM_JOINED' as const,
+        roomId: 'K7M2PX',
+        clientId: 'client-1',
+        clientName: 'Budi',
+      };
+      harness.getSignalingCallbacks().onJoined(joined);
+      harness.getWebRtcCallbacks().onConnectionStateChange('connected');
+
+      // Server socket drops: mic stays open and the session retries
+      vi.mocked(audioCapture.stop).mockClear();
+      harness.getSignalingCallbacks().onClose({ code: 1006, reason: '', expected: false });
+      expect(session.getState().status).toBe('connecting');
+      expect(audioCapture.stop).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(signalingMock.connect).toHaveBeenCalledTimes(2);
+      expect(harness.getSignalingOptions().resumeId).toBe('client-1');
+
+      harness.getSignalingCallbacks().onJoined(joined);
+      harness.getWebRtcCallbacks().onConnectionStateChange('connected');
+      expect(session.getState().status).toBe('live');
+
+      // Operator panel closes: audio failure waits instead of rejoining
+      harness.getSignalingCallbacks().onHostPresence!(true);
+      harness.getWebRtcCallbacks().onConnectionStateChange('failed');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(signalingMock.connect).toHaveBeenCalledTimes(2);
+      expect(session.getState().statusDetail).toContain('Menunggu');
+
+      const offers = vi.mocked(webrtcMock.startOffer).mock.calls.length;
+      harness.getSignalingCallbacks().onHostPresence!(false);
+      expect(webrtcMock.startOffer).toHaveBeenCalledTimes(offers + 1);
+
+      // A P2P blip that does not heal triggers a rejoin
+      harness.getWebRtcCallbacks().onConnectionStateChange('disconnected');
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(signalingMock.connect).toHaveBeenCalledTimes(3);
+
+      session.disconnect();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
+

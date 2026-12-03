@@ -7,6 +7,7 @@ import {
   type IceCandidatePayload,
   type RelayedSignalMessage,
   type RoomCreatedMessage,
+  type RoomResumedMessage,
   type SessionDescriptionPayload,
 } from './protocol';
 
@@ -22,6 +23,8 @@ export interface WebSocketLike {
 
 export const WS_READY_STATE_CONNECTING = 0;
 export const WS_READY_STATE_OPEN = 1;
+/** Another Operator panel took over this room. */
+export const WS_CLOSE_REPLACED = 4003;
 
 export interface HostSignalPayload {
   sdp?: SessionDescriptionPayload;
@@ -30,6 +33,7 @@ export interface HostSignalPayload {
 
 export interface HostSignalingCallbacks {
   onRoomCreated: (msg: RoomCreatedMessage) => void;
+  onRoomResumed?: (msg: RoomResumedMessage) => void;
   onClientJoined: (msg: ClientJoinedMessage) => void;
   onClientLeft: (msg: ClientLeftMessage) => void;
   onSignal: (msg: RelayedSignalMessage) => void;
@@ -40,6 +44,8 @@ export interface HostSignalingCallbacks {
 
 export interface HostSignalingOptions {
   url: string;
+  /** Reclaim an existing room instead of creating a new one. */
+  resume?: { roomId: string; hostToken: string };
   connectTimeoutMs?: number;
   pingIntervalMs?: number;
   webSocketFactory?: (url: string) => WebSocketLike;
@@ -245,7 +251,11 @@ export class HostSignalingClient {
       if (this.socket !== ws || this.closedManually) {
         return;
       }
-      this.sendMessage({ type: 'CREATE_ROOM' });
+      this.sendMessage(
+        this.options.resume
+          ? { type: 'RESUME_ROOM', ...this.options.resume }
+          : { type: 'CREATE_ROOM' },
+      );
     };
 
     ws.onmessage = (event) => {
@@ -266,6 +276,13 @@ export class HostSignalingClient {
           this.roomCreated = true;
           this.clearConnectTimer();
           this.options.callbacks.onRoomCreated(msg);
+          this.startPingLoop();
+          break;
+
+        case 'ROOM_RESUMED':
+          this.roomCreated = true;
+          this.clearConnectTimer();
+          this.options.callbacks.onRoomResumed?.(msg);
           this.startPingLoop();
           break;
 
@@ -353,11 +370,16 @@ export class HostSignalingClient {
     });
   }
 
+  /** Ends the room for everyone. Plain disconnect() leaves it resumable. */
+  public closeRoom(): boolean {
+    return this.sendMessage({ type: 'CLOSE_ROOM' });
+  }
+
   public disconnect(): void {
     this.closedManually = true;
     this.clearConnectTimer();
     this.stopPingLoop();
-    this.closeSocketSilently(1000, 'Operator closed room');
+    this.closeSocketSilently(1000, 'Operator disconnected');
   }
 
   public sendPing(): boolean {

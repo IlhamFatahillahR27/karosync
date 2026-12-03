@@ -36,6 +36,16 @@ export interface CreateRoomMessage {
   type: 'CREATE_ROOM';
 }
 
+export interface ResumeRoomMessage {
+  type: 'RESUME_ROOM';
+  roomId: string;
+  hostToken: string;
+}
+
+export interface CloseRoomMessage {
+  type: 'CLOSE_ROOM';
+}
+
 export interface SignalMessage {
   type: 'SIGNAL';
   targetId: string;
@@ -57,6 +67,8 @@ export interface PingMessage {
 
 export type HostToServerMessage =
   | CreateRoomMessage
+  | ResumeRoomMessage
+  | CloseRoomMessage
   | SignalMessage
   | KickClientMessage
   | PingMessage;
@@ -66,6 +78,13 @@ export type HostToServerMessage =
 export interface RoomCreatedMessage {
   type: 'ROOM_CREATED';
   roomId: string;
+  hostToken?: string;
+}
+
+export interface RoomResumedMessage {
+  type: 'ROOM_RESUMED';
+  roomId: string;
+  clients: Array<{ clientId: string; clientName: string }>;
 }
 
 export interface ClientJoinedMessage {
@@ -104,6 +123,7 @@ export interface PongMessage {
 
 export type ServerToHostMessage =
   | RoomCreatedMessage
+  | RoomResumedMessage
   | ClientJoinedMessage
   | ClientLeftMessage
   | RelayedSignalMessage
@@ -244,7 +264,26 @@ export function parseHostServerMessage(rawText: string): ServerToHostMessage | n
       return {
         type: 'ROOM_CREATED',
         roomId: parsed.roomId,
+        ...(typeof parsed.hostToken === 'string' ? { hostToken: parsed.hostToken } : {}),
       };
+    }
+
+    case 'ROOM_RESUMED': {
+      if (typeof parsed.roomId !== 'string' || !Array.isArray(parsed.clients)) {
+        return null;
+      }
+      const clients: RoomResumedMessage['clients'] = [];
+      for (const entry of parsed.clients as unknown[]) {
+        if (
+          !isRecord(entry) ||
+          typeof entry.clientId !== 'string' ||
+          typeof entry.clientName !== 'string'
+        ) {
+          return null;
+        }
+        clients.push({ clientId: entry.clientId, clientName: entry.clientName });
+      }
+      return { type: 'ROOM_RESUMED', roomId: parsed.roomId, clients };
     }
 
     case 'CLIENT_JOINED': {

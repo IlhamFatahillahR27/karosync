@@ -8,6 +8,7 @@ export interface SignalingServerOptions {
   port?: number;
   maxClientsPerRoom?: number;
   heartbeatIntervalMs?: number;
+  hostGraceMs?: number;
   maxPayloadBytes?: number;
   allowedOrigins?: string[];
 }
@@ -78,6 +79,7 @@ export function createSignalingServer(
 
   const roomManager = new RoomManager({
     maxClientsPerRoom: options.maxClientsPerRoom,
+    hostGraceMs: options.hostGraceMs,
   });
 
   const aliveMap = new WeakMap<WebSocket, boolean>();

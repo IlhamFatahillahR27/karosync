@@ -11,6 +11,8 @@ export type ValidationResult<T> =
   | { ok: true; value: T }
   | { ok: false; code: ErrorCode; message: string };
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const VALID_SDP_TYPES = new Set(['offer', 'answer', 'pranswer', 'rollback']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -100,6 +102,30 @@ export function parseIncomingMessage(rawText: string): ValidationResult<Incoming
         value: { type: 'CREATE_ROOM' },
       };
 
+    case 'RESUME_ROOM': {
+      if (typeof parsed.roomId !== 'string' || typeof parsed.hostToken !== 'string') {
+        return {
+          ok: false,
+          code: 'INVALID_PAYLOAD',
+          message: 'RESUME_ROOM requires string "roomId" and "hostToken".',
+        };
+      }
+      return {
+        ok: true,
+        value: {
+          type: 'RESUME_ROOM',
+          roomId: parsed.roomId.trim().toUpperCase(),
+          hostToken: parsed.hostToken,
+        },
+      };
+    }
+
+    case 'CLOSE_ROOM':
+      return {
+        ok: true,
+        value: { type: 'CLOSE_ROOM' },
+      };
+
     case 'JOIN_ROOM': {
       if (typeof parsed.roomId !== 'string' || typeof parsed.clientName !== 'string') {
         return {
@@ -128,12 +154,18 @@ export function parseIncomingMessage(rawText: string): ValidationResult<Incoming
         };
       }
 
+      const resumeId =
+        typeof parsed.resumeId === 'string' && UUID_PATTERN.test(parsed.resumeId)
+          ? parsed.resumeId.toLowerCase()
+          : undefined;
+
       return {
         ok: true,
         value: {
           type: 'JOIN_ROOM',
           roomId,
           clientName,
+          ...(resumeId ? { resumeId } : {}),
         },
       };
     }

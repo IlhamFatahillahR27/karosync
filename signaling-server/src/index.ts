@@ -6,6 +6,12 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseNonNegativeInt(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
 function parseOriginList(raw: string | undefined): string[] {
   if (!raw) return [];
   return raw
@@ -18,6 +24,7 @@ const host = process.env.HOST ?? '0.0.0.0';
 const port = parsePositiveInt(process.env.PORT, 8080);
 const maxClientsPerRoom = parsePositiveInt(process.env.MAX_CLIENTS_PER_ROOM, 8);
 const heartbeatIntervalMs = parsePositiveInt(process.env.HEARTBEAT_INTERVAL_MS, 30_000);
+const hostGraceMs = parseNonNegativeInt(process.env.HOST_GRACE_MS);
 const allowedOrigins = parseOriginList(process.env.ALLOWED_ORIGINS);
 
 const server = createSignalingServer({
@@ -25,6 +32,7 @@ const server = createSignalingServer({
   port,
   maxClientsPerRoom,
   heartbeatIntervalMs,
+  hostGraceMs,
   allowedOrigins,
 });
 

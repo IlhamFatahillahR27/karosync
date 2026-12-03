@@ -42,6 +42,13 @@ if (appRoot) {
     ui.destroy();
   };
 
+  window.addEventListener('online', () => session.retryNow());
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      session.retryNow();
+    }
+  });
+
   window.addEventListener('pagehide', cleanup);
   window.addEventListener('beforeunload', cleanup);
 }

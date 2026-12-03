@@ -29,6 +29,66 @@ export interface SavedCompressorConfig {
   thresholdDb: number;
 }
 
+export interface SavedPeerPrefs {
+  volume: number;
+  hostMuted: boolean;
+}
+
+export interface SavedRoom {
+  roomId: string;
+  hostToken: string;
+  signalingUrl: string;
+  peers: Record<string, SavedPeerPrefs>;
+}
+
+export interface RoomStore {
+  load(): SavedRoom | null;
+  save(room: SavedRoom): void;
+  clear(): void;
+}
+
+const STORAGE_ROOM_KEY = 'karosync.operator.room';
+
+export const localRoomStore: RoomStore = {
+  load() {
+    try {
+      const parsed = JSON.parse(
+        window.localStorage.getItem(STORAGE_ROOM_KEY) ?? 'null',
+      ) as Partial<SavedRoom> | null;
+      if (
+        !parsed ||
+        typeof parsed.roomId !== 'string' ||
+        typeof parsed.hostToken !== 'string' ||
+        typeof parsed.signalingUrl !== 'string'
+      ) {
+        return null;
+      }
+      return {
+        roomId: parsed.roomId,
+        hostToken: parsed.hostToken,
+        signalingUrl: parsed.signalingUrl,
+        peers: typeof parsed.peers === 'object' && parsed.peers ? parsed.peers : {},
+      };
+    } catch {
+      return null;
+    }
+  },
+  save(room) {
+    try {
+      window.localStorage.setItem(STORAGE_ROOM_KEY, JSON.stringify(room));
+    } catch {
+      // Ignore storage errors
+    }
+  },
+  clear() {
+    try {
+      window.localStorage.removeItem(STORAGE_ROOM_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  },
+};
+
 const STORAGE_SETTINGS_KEY = 'karosync.operator.settings';
 const STORAGE_DUCKING_KEY = 'karosync.operator.duckingEnabled';
 const STORAGE_COMPRESSOR_KEY = 'karosync.operator.compressor';

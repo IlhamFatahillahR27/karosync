@@ -36,6 +36,7 @@ export interface SignalingClientCallbacks {
   onSignal: (msg: RelayedSignalMessage) => void;
   onKicked: (msg: KickedMessage) => void;
   onRoomClosed: (msg: RoomClosedMessage) => void;
+  onHostPresence?: (away: boolean) => void;
   onPingUpdate?: (pingMs: number) => void;
   onError: (code: ErrorCode | 'CONNECTION_ERROR' | 'TIMEOUT', message: string) => void;
   onClose: (info: { code: number; reason: string; expected: boolean }) => void;
@@ -45,6 +46,7 @@ export interface SignalingClientOptions {
   url: string;
   roomId: string;
   clientName: string;
+  resumeId?: string;
   connectTimeoutMs?: number;
   pingIntervalMs?: number;
   webSocketFactory?: (url: string) => WebSocketLike;
@@ -129,6 +131,7 @@ export class SignalingClient {
         type: 'JOIN_ROOM',
         roomId: this.options.roomId,
         clientName: this.options.clientName,
+        ...(this.options.resumeId ? { resumeId: this.options.resumeId } : {}),
       });
     };
 
@@ -164,6 +167,11 @@ export class SignalingClient {
 
         case 'SIGNAL':
           this.options.callbacks.onSignal(msg);
+          break;
+
+        case 'HOST_AWAY':
+        case 'HOST_RESUMED':
+          this.options.callbacks.onHostPresence?.(msg.type === 'HOST_AWAY');
           break;
 
         case 'KICKED':

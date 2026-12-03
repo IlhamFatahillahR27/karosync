@@ -57,6 +57,7 @@ Lihat template di [signaling-server/.env.example](./signaling-server/.env.exampl
 | `PORT` | `8080` | Port server HTTP/WebSocket |
 | `MAX_CLIENTS_PER_ROOM` | `8` | Batas maksimal mic client per room (naikkan mis. ke `12` untuk >8 mic) |
 | `HEARTBEAT_INTERVAL_MS` | `30000` | Interval ping/pong heartbeat WebSocket (ms) |
+| `HOST_GRACE_MS` | `600000` | Lama room dipertahankan saat Operator terputus / panel ditutup (ms). `0` = langsung ditutup |
 | `ALLOWED_ORIGINS` | *(kosong = semua)* | Daftar origin WebSocket yang diizinkan, dipisah koma (mendukung wildcard seperti `chrome-extension://*`) |
 
 ### Health Check
@@ -73,8 +74,12 @@ curl http://localhost:8080/health
 | Arah | Event `type` | Payload |
 | :--- | :--- | :--- |
 | Host → Server | `CREATE_ROOM` | `{ "type": "CREATE_ROOM" }` |
-| Server → Host | `ROOM_CREATED` | `{ "type": "ROOM_CREATED", "roomId": "K7M2PX" }` |
-| Client → Server | `JOIN_ROOM` | `{ "type": "JOIN_ROOM", "roomId": "K7M2PX", "clientName": "Budi" }` |
+| Server → Host | `ROOM_CREATED` | `{ "type": "ROOM_CREATED", "roomId": "K7M2PX", "hostToken": "..." }` |
+| Host → Server | `RESUME_ROOM` | `{ "type": "RESUME_ROOM", "roomId": "K7M2PX", "hostToken": "..." }` |
+| Server → Host | `ROOM_RESUMED` | `{ "type": "ROOM_RESUMED", "roomId": "K7M2PX", "clients": [{ "clientId", "clientName" }] }` |
+| Host → Server | `CLOSE_ROOM` | `{ "type": "CLOSE_ROOM" }` |
+| Server → Client | `HOST_AWAY` / `HOST_RESUMED` | `{ "type": "HOST_AWAY", "roomId": "K7M2PX" }` |
+| Client → Server | `JOIN_ROOM` | `{ "type": "JOIN_ROOM", "roomId": "K7M2PX", "clientName": "Budi", "resumeId"?: "<clientId lama>" }` |
 | Server → Client | `ROOM_JOINED` | `{ "type": "ROOM_JOINED", "roomId": "K7M2PX", "clientId": "...", "clientName": "Budi" }` |
 | Server → Host | `CLIENT_JOINED` | `{ "type": "CLIENT_JOINED", "roomId": "K7M2PX", "clientId": "...", "clientName": "Budi" }` |
 | Host ↔ Client | `SIGNAL` | `{ "type": "SIGNAL", "targetId": "host" \| "<clientId>", "senderId": "...", "sdp"?, "candidate"? }` |
@@ -94,6 +99,7 @@ Aplikasi web *mobile-first* di `client-web/` untuk Android & iOS Safari agar pon
 - **Room & Status Connection**: Otomatis membaca `?room=<roomId>` (6 karakter) dari hasil scan QR maupun input manual, input `Nama Penyanyi` (1–32 karakter), dan indikator status `Connecting`, `Live on Air`, `Muted by Host`, serta `Disconnected`.
 - **Low-Latency & Anti-Feedback Vocal Capture**: Default **Low-Latency** (`echoCancellation: false`, `noiseSuppression: false`, `autoGainControl: false`, `latency: 0.01`, Opus 10ms framing) untuk jalur tercepat, plus opsi sekunder **Anti-Dengung (AEC)** (manfaatnya kecil terhadap speaker TV karena HP tidak punya referensi audionya), lengkap dengan *local audio visualizer* berbasis `AnalyserNode` (tanpa routing ke speaker lokal).
 - **WebRTC P2P Sender**: `RTCPeerConnection` dengan fallback STUN `stun:stun.l.google.com:19302` (otomatis memprioritaskan kandidat LAN lokal) dan diagnostik jalur/RTT.
+- **Auto Reconnect**: setelah berhasil bergabung, putus WebSocket / WebRTC / mikrofon memicu sambung ulang otomatis (jeda 1–8 detik, maksimal 20 percobaan, slot mic yang sama). Berhenti jika di-kick, room ditutup, atau pengguna menekan Disconnect.
 - **Mobile Safeguards**: **Screen Wake Lock API** dengan *auto re-acquire* saat `visibilitychange`, tombol **Self-Mute / Unmute** lokal (`audioTrack.enabled`), serta deteksi *secure context* (HTTPS).
 - **Single-Tunnel Dev Proxy**: `vite.config.ts` mengizinkan host tunnel (`allowedHosts: true`) dan mem-proxy `/ws` + `/health` ke `signaling-server` lokal (`127.0.0.1:8080`).
 
@@ -121,6 +127,7 @@ Ekstensi Google Chrome Manifest V3 (**KaroSync Operator**) di `extension/` berba
 
 ### Fitur Utama
 - **Room, Test Koneksi & QR Code**: Dilengkapi tombol **Test Koneksi Server** (uji konektivitas WebSocket + ping sebelum membuat room tanpa beban *polling* saat live), terhubung ke `@karosync/signaling` (`CREATE_ROOM`), menampilkan kode room 6 karakter, QR Code untuk **KaroSync Mic** (`qrcode`), tombol **Copy Mic Link** & **Salin Kode**, serta panel *Settings* dengan deteksi *Mixed Content* + tombol cepat proxy `/ws`.
+- **Room Tahan Panel Ditutup**: room, volume, dan status mute per mic dipulihkan saat Side Panel dibuka lagi (selama `HOST_GRACE_MS`). Suara mic **berhenti** selama panel tertutup. Hanya tombol **Keluar & Tutup Session Room** yang mengakhiri room.
 - **YouTube Master & Quick Ducking**: Content Script (`*://www.youtube.com/*`) mengontrol `video.volume` (`SET_YT_VOLUME`) dan status tab aktif (`GET_YT_STATUS`), menahan volume operator agar tidak ter-reset saat YouTube berpindah lagu (SPA), serta **Quick Ducking (30%)** otomatis saat vokal aktif.
 - **Multi-Peer WebRTC Receiver & Web Audio Mixer**: Mengelola banyak `RTCPeerConnection` paralel (`Map<clientId, PeerEntry>`), DataChannel `karosync-control` dua arah (`HOST_MUTE` / `SELF_MUTE`), tombol **Solo** per penyanyi & **Mute Semua** instan, serta bus **Web Audio API** (`AudioContext({ latencyHint: 'interactive' })`) dengan `MediaStreamAudioSourceNode` → `BiquadFilterNode` (High-Pass 120 Hz) → `GainNode` per mic → `AnalyserNode` (VU meter) → Noise Gate (`AudioWorklet`, fallback `GainNode`) → `Master GainNode` → 6 notch filter anti-feedback → `DynamicsCompressorNode` (atau soft-clipper pada Mode Delay Rendah) → speaker/TV.
 - **Anti-Feedback DSP & HDMI Audio Tuning**: Klik badge **DSP · Limiter** di panel *Active Mics* untuk menyetel **High-Pass Filter (120 Hz)**, **Noise Gate (Auto-Cut saat Diam)** + slider threshold, preset limiter (**Balanced `-18 dB / 8:1`** default, **TV Safe `-22 dB / 12:1`**, **Stage `-12 dB / 6:1`**), slider threshold limiter (`-36 dB` s.d. `-6 dB`), serta indikator *AudioContext Latency* (`ms`). Catatan: `DynamicsCompressorNode` otomatis menambah *makeup gain* pada suara pelan (kira-kira TV Safe +10 dB, Balanced +7 dB, Stage +2 dB), sehingga saat feedback pilih **Stage** atau **Mode Delay Rendah**.
